@@ -16,15 +16,15 @@
  * Run:      ./os_shell
  */
 
-#include <stdio.h>      // printf, perror, rename
-#include <string.h>     // strcmp, strcpy, strlen, memset, memcpy
+#include <stdio.h>      
+#include <string.h>     
 #include <fcntl.h>      // open() and O_CREAT, O_WRONLY, O_TRUNC, O_RDONLY
-#include <unistd.h>     // read(), write(), close(), fsync()
+#include <unistd.h>     
 
 #define DISK_FILE   "vdisk.bin"
 #define TEMP_FILE   "vdisk.tmp"
-#define MAGIC       356            // marks a valid disk
 
+#define MAGIC       356            // marks a valid disk
 #define BLOCK_SIZE  512            // size of one data block (one sector)
 #define NUM_INODES  64             // max number of files + directories
 #define NUM_BLOCKS  128            // number of data blocks
