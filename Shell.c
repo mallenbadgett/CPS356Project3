@@ -28,20 +28,20 @@
 #include <string.h>
 #include <stdint.h>
 
-/* ---------- Virtual disk geometry ---------- */
+// Virtual disk geometry
 #define DISK_MAGIC       0x5346534Fu   /* "OSFS" */
 #define DISK_VERSION     1u
-#define MAX_ENTRIES      128           /* max files + directories      */
-#define BLOCK_SIZE       512           /* bytes per data block         */
-#define NUM_BLOCKS       256           /* 256 * 512 = 128 KB of data   */
-#define MAX_NAME         64            /* incl. terminating '\0'       */
-#define MAX_FILE_BLOCKS  16            /* direct blocks per file       */
-#define MAX_FILE_SIZE    (MAX_FILE_BLOCKS * BLOCK_SIZE)   /* 8 KB      */
+#define MAX_ENTRIES      128           // max files + directories
+#define BLOCK_SIZE       512           // bytes per data block
+#define NUM_BLOCKS       256           // 256 * 512 = 128 KB of data
+#define MAX_NAME         64            //incl. terminating '\0'
+#define MAX_FILE_BLOCKS  16            // direct blocks per file
+#define MAX_FILE_SIZE    (MAX_FILE_BLOCKS * BLOCK_SIZE)   // 8 KB
 
 #define ROOT             0
 #define NO_BLOCK         (-1)
 
-/* ---------- Shell limits ---------- */
+//Shell limits
 #define MAX_LINE         (MAX_FILE_SIZE + 1024)
 #define MAX_TOKENS       32
 #define MAX_PATH         2048
@@ -57,12 +57,12 @@ typedef struct {
 } Superblock;
 
 typedef struct {
-    uint8_t  used;                     /* 1 if slot holds a file/dir   */
-    uint8_t  type;                     /* TYPE_FILE or TYPE_DIR        */
+    uint8_t  used;                     //1 if slot holds a file/dir
+    uint8_t  type;                    // TYPE_FILE or TYPE_DIR
     char     name[MAX_NAME];
-    int32_t  parent;                   /* index of parent directory    */
-    uint32_t size;                     /* file size in bytes           */
-    int32_t  blocks[MAX_FILE_BLOCKS];  /* data block indices or -1     */
+    int32_t  parent;                   // index of parent directory
+    uint32_t size;                     // file size in bytes
+    int32_t  blocks[MAX_FILE_BLOCKS];  // data block indices or -1
 } Entry;
 
 typedef struct {
@@ -72,15 +72,15 @@ typedef struct {
     char       data[NUM_BLOCKS][BLOCK_SIZE];
 } Disk;
 
-static Disk        disk;               /* in-memory copy of the disk   */
-static int         cwd = ROOT;         /* current working directory    */
+static Disk        disk;               // in-memory copy of the disk
+static int         cwd = ROOT;         // current working directory
 static const char *disk_path = "vdisk.bin";
 
-/* =================================================================== */
-/*                        Disk persistence                             */
-/* =================================================================== */
 
-/* Create a brand-new, empty file system containing only "/". */
+//                      Disk persistence
+
+
+// Create a brand-new, empty file system containing only "/"
 static void format_disk(void)
 {
     int i, b;
@@ -120,7 +120,7 @@ static int save_disk(void)
     return 0;
 }
 
-/* Load the disk from the host file, or create a new one. */
+// Load the disk from the host file, or create a new one
 static void load_disk(void)
 {
     FILE *fp = fopen(disk_path, "rb");
@@ -147,9 +147,9 @@ static void load_disk(void)
     }
 }
 
-/* =================================================================== */
-/*                     Block and entry management                      */
-/* =================================================================== */
+
+//Block and entry management
+
 
 static int count_free_blocks(void)
 {
@@ -174,7 +174,7 @@ static int file_block_count(const Entry *e)
     return n;
 }
 
-/* Returns a free block index and marks it used, or -1 if disk is full. */
+// Returns a free block index and marks it used, or -1 if disk is full.
 static int alloc_block(void)
 {
     int i;
@@ -188,7 +188,7 @@ static int alloc_block(void)
     return -1;
 }
 
-/* Release every data block owned by a file and set its size to 0. */
+// Release every data block owned by a file and set its size to 0.
 static void free_file_blocks(Entry *e)
 {
     int i;
@@ -201,7 +201,7 @@ static void free_file_blocks(Entry *e)
     e->size = 0;
 }
 
-/* Returns an unused entry index, or -1 if the entry table is full. */
+// Returns an unused entry index, or -1 if the entry table is full.
 static int alloc_entry(void)
 {
     int i;
@@ -211,7 +211,7 @@ static int alloc_entry(void)
     return -1;
 }
 
-/* Fully clear an entry slot (blocks must already be freed). */
+// Fully clear an entry slot (blocks must already be freed)
 static void release_entry(int idx)
 {
     int b;
@@ -220,7 +220,7 @@ static void release_entry(int idx)
         disk.entries[idx].blocks[b] = NO_BLOCK;
 }
 
-/* Create a new entry under `parent`. Returns index or -1 (table full). */
+// Create a new entry under `parent`. Returns index or -1 (table full)
 static int create_entry(int parent, const char *name, EntryType type)
 {
     int idx = alloc_entry();
@@ -236,11 +236,11 @@ static int create_entry(int parent, const char *name, EntryType type)
     return idx;
 }
 
-/*
- * Replace a file's contents with `len` bytes from `buf`.
- * The old contents are kept if the new data does not fit.
- * Returns 0 on success, -1 on error (message already printed).
- */
+
+ //Replace a file's contents with `len` bytes from `buf`.
+ //The old contents are kept if the new data does not fit.
+ //Returns 0 on success, -1 on error (message already printed).
+
 static int write_file_data(int idx, const char *buf, size_t len)
 {
     Entry *e = &disk.entries[idx];
@@ -272,7 +272,7 @@ static int write_file_data(int idx, const char *buf, size_t len)
     return 0;
 }
 
-/* Copy a file's contents into `buf` (must hold MAX_FILE_SIZE bytes). */
+// Copy a file's contents into `buf` (must hold MAX_FILE_SIZE bytes).
 static size_t read_file_data(int idx, char *buf)
 {
     const Entry *e = &disk.entries[idx];
@@ -289,13 +289,12 @@ static size_t read_file_data(int idx, char *buf)
     return off;
 }
 
-/* =================================================================== */
-/*                       Directory and path helpers                    */
-/* =================================================================== */
+// Directory and path helpers
+
 
 static int is_dir(int idx)  { return disk.entries[idx].type == TYPE_DIR; }
 
-/* Find a child named `name` inside directory `parent`. -1 if none. */
+// Find a child named `name` inside directory `parent`. -1 if none
 static int find_child(int parent, const char *name)
 {
     int i;
@@ -315,7 +314,7 @@ static int has_children(int dir)
     return 0;
 }
 
-/* Returns 1 if `anc` is `node` itself or one of its ancestors. */
+// Returns 1 if `anc` is `node` itself or one of its ancestors.
 static int is_ancestor(int anc, int node)
 {
     while (1) {
@@ -327,7 +326,7 @@ static int is_ancestor(int anc, int node)
     }
 }
 
-/* A valid name is non-empty, short enough, has no '/', and isn't . or .. */
+//A valid name is non-empty, short enough, has no '/', and isn't . or ..
 static int valid_name(const char *name)
 {
     size_t len = strlen(name);
@@ -340,11 +339,11 @@ static int valid_name(const char *name)
     return 1;
 }
 
-/*
- * Resolve an absolute ("/a/b") or relative ("a/../b") path.
- * Returns the entry index, or -1 if any component does not exist
- * or a non-final component is a file.
- */
+
+ // Resolve an absolute ("/a/b") or relative ("a/../b") path.
+ //Returns the entry index, or -1 if any component does not exist
+ //or a non-final component is a file.
+
 static int resolve_path(const char *path)
 {
     char buf[MAX_PATH];
@@ -376,11 +375,11 @@ static int resolve_path(const char *path)
     return cur;
 }
 
-/*
- * Split a path into (parent directory index, final name) for commands
- * that create something new. Returns 0 on success, or prints an error
- * and returns -1.
- */
+
+ // Split a path into (parent directory index, final name) for commands
+ //that create something new. Returns 0 on success, or prints an error
+ //and returns -1.
+
 static int split_path(const char *path, int *parent_out, char *name_out)
 {
     char buf[MAX_PATH];
@@ -394,7 +393,7 @@ static int split_path(const char *path, int *parent_out, char *name_out)
     }
     strcpy(buf, path);
 
-    /* strip trailing slashes ("dir/" -> "dir") but keep a lone "/" */
+    // strip trailing slashes ("dir/" -> "dir") but keep a lone "/"
     len = strlen(buf);
     while (len > 1 && buf[len - 1] == '/')
         buf[--len] = '\0';
@@ -402,7 +401,7 @@ static int split_path(const char *path, int *parent_out, char *name_out)
     slash = strrchr(buf, '/');
     if (slash == NULL) {
         parent = cwd;
-        slash  = buf - 1;                      /* name starts at buf[0] */
+        slash  = buf - 1;                   // name starts at buf[0]
     } else if (slash == buf) {
         parent = ROOT;
     } else {
@@ -428,7 +427,7 @@ static int split_path(const char *path, int *parent_out, char *name_out)
     return 0;
 }
 
-/* Build the absolute path of an entry into `out` (size MAX_PATH). */
+// Build the absolute path of an entry into `out` (size MAX_PATH)
 static void build_path(int idx, char *out)
 {
     int chain[MAX_ENTRIES];
@@ -449,10 +448,10 @@ static void build_path(int idx, char *out)
     }
 }
 
-/* =================================================================== */
-/*                         Command handlers                            */
-/*   Each returns 1 if the file system was modified (needs saving).    */
-/* =================================================================== */
+
+//                       Command handlers
+//  Each returns 1 if the file system was modified (needs saving).
+
 
 static int cmd_mkdir(int argc, char **argv)
 {
@@ -551,7 +550,7 @@ static int cmd_cd(int argc, char **argv)
 {
     int target;
 
-    if (argc < 2) {                            /* plain `cd` goes to root */
+    if (argc < 2) {                            // plain `cd` goes to root
         cwd = ROOT;
         return 0;
     }
@@ -631,7 +630,7 @@ static int cmd_write(int argc, char **argv)
         return 0;
     }
 
-    /* join remaining tokens so unquoted text still works */
+    // join remaining tokens so unquoted text still works
     text[0] = '\0';
     for (i = 2; i < argc; i++) {
         if (i > 2)
@@ -688,10 +687,10 @@ static int cmd_cp(int argc, char **argv)
         return 0;
     }
 
-    /* figure out where the copy goes */
+    // figure out where the copy goes
     dest = resolve_path(argv[2]);
     if (dest >= 0 && is_dir(dest)) {
-        parent = dest;                         /* copy into directory */
+        parent = dest;                         // copy into directory
         strcpy(name, disk.entries[src].name);
         dest = find_child(parent, name);
     } else if (dest < 0) {
@@ -708,7 +707,7 @@ static int cmd_cp(int argc, char **argv)
         return 0;
     }
 
-    if (dest < 0) {                            /* need a new entry */
+    if (dest < 0) {                            // need a new entry
         dest = create_entry(parent, name, TYPE_FILE);
         if (dest < 0) {
             printf("Error: Disk Full (no free directory entries)\n");
@@ -720,7 +719,7 @@ static int cmd_cp(int argc, char **argv)
     len = read_file_data(src, buf);
     if (write_file_data(dest, buf, len) < 0) {
         if (created)
-            release_entry(dest);               /* undo the new entry */
+            release_entry(dest);               // undo the new entry
         return 0;
     }
     return 1;
@@ -746,13 +745,13 @@ static int cmd_mv(int argc, char **argv)
     }
 
     dest = resolve_path(argv[2]);
-    if (dest >= 0 && is_dir(dest)) {           /* move into directory */
+    if (dest >= 0 && is_dir(dest)) {           // move into directory
         parent = dest;
         strcpy(name, disk.entries[src].name);
-    } else if (dest >= 0) {                    /* dest is an existing file */
+    } else if (dest >= 0) {                    // dest is an existing file
         parent = disk.entries[dest].parent;
         strcpy(name, disk.entries[dest].name);
-    } else {                                   /* rename / move to new name */
+    } else {                                   // rename / move to new name
         if (split_path(argv[2], &parent, name) < 0)
             return 0;
     }
@@ -764,13 +763,13 @@ static int cmd_mv(int argc, char **argv)
 
     existing = find_child(parent, name);
     if (existing == src)
-        return 0;                              /* nothing to do */
+        return 0;                              // nothing to do
     if (existing >= 0) {
         if (is_dir(existing) || is_dir(src)) {
             printf("Error: '%s' already exists\n", name);
             return 0;
         }
-        free_file_blocks(&disk.entries[existing]);   /* overwrite file */
+        free_file_blocks(&disk.entries[existing]);   // overwrite file
         release_entry(existing);
     }
 
@@ -811,9 +810,9 @@ static int cmd_df(void)
     return 0;
 }
 
-/* =================================================================== */
-/*                         Input parsing                               */
-/* =================================================================== */
+
+//                         Input parsing
+
 
 /*
  * Split a command line into tokens. Double quotes group words with
@@ -863,9 +862,9 @@ static int tokenize(const char *line, char *store, char **tokens, int max)
     return in_quote ? -1 : count;
 }
 
-/* =================================================================== */
-/*                              Main loop                              */
-/* =================================================================== */
+
+//Main loop
+
 
 static void print_prompt(void)
 {
