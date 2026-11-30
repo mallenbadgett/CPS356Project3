@@ -1,546 +1,675 @@
 /*
- * os_shell.c - Shell Simulator with File System Persistence
- * CPS 356 Operating Systems - Project 3
+ * CPS 356 - Operating Systems - Project 3
+ * Shell Simulator with File System Persistence
  *
- * The whole file system is stored inside ONE binary file: vdisk.bin
+ * The whole file system is stored in ONE file on the host: vdisk.bin
+ * It follows the simple file system from the Persistence lectures:
  *
- * Virtual disk layout (one struct, saved/loaded with one fwrite/fread):
- *   [ magic number | entry table | block bitmap | data blocks ]
+ *    | Superblock | inode bitmap | data bitmap | inode table | data blocks |
  *
- *  - Each file or directory is one "entry" (like an inode).
- *  - Each entry stores the index of its parent directory.
- *    A directory's contents = every entry whose parent is that directory.
- *  - File text is stored in fixed-size data blocks.
- *  - Entry 0 is always the root directory "/".
+ *  - Every file and directory is an inode (type, size, links, pointers).
+ *  - A directory is a list of (name, inode number) pairs.
+ *    Every directory has "." (itself) and ".." (its parent).
+ *  - The bitmaps say which inodes and data blocks are used (1) or free (0).
  *
  * Compile:  gcc os_shell.c -o os_shell
  * Run:      ./os_shell
  */
 
-#include <stdio.h>
-#include <string.h>
+#include <stdio.h>      // printf, perror, rename
+#include <string.h>     // strcmp, strcpy, strlen, memset, memcpy
+#include <fcntl.h>      // open() and O_CREAT, O_WRONLY, O_TRUNC, O_RDONLY
+#include <unistd.h>     // read(), write(), close(), fsync()
 
-/* ---------- Disk settings ---------- */
-#define DISK_FILE       "vdisk.bin"
-#define MAGIC           356           /* marks a valid disk file          */
-#define MAX_ENTRIES     64            /* max files + directories          */
-#define NUM_BLOCKS      128           /* number of data blocks            */
-#define BLOCK_SIZE      256           /* bytes per block                  */
-#define BLOCKS_PER_FILE 8             /* max blocks one file can use      */
-#define MAX_FILE_SIZE   (BLOCKS_PER_FILE * BLOCK_SIZE)   /* 2048 bytes    */
-#define MAX_NAME        32
+#define DISK_FILE   "vdisk.bin"
+#define TEMP_FILE   "vdisk.tmp"
+#define MAGIC       356            // marks a valid disk
 
-#define ROOT     0
-#define UNUSED   0                    /* entry types */
-#define T_FILE   1
-#define T_DIR    2
+#define BLOCK_SIZE  512            // size of one data block (one sector)
+#define NUM_INODES  64             // max number of files + directories
+#define NUM_BLOCKS  128            // number of data blocks
+#define NUM_DIRECT  12             // direct pointers in each inode
+#define MAX_FILE_SIZE (NUM_DIRECT * BLOCK_SIZE)   // 6144 bytes
+#define MAX_NAME    28             // max name length (with '\0')
 
-#define MAX_LINE 4096
-#define MAX_ARGS 8
+#define ROOT        0              // inode 0 is the root directory "/"
+#define FREE        0              // inode types
+#define FILE_TYPE   1
+#define DIR_TYPE    2
 
-/* ---------- Data structures ---------- */
-typedef struct {
-    int  type;                        /* UNUSED, T_FILE or T_DIR          */
+#define MAX_LINE    8192
+#define MAX_ARGS    4
+
+/* ---------------- On-disk structures ---------------- */
+
+struct superblock {
+    int magic;
+    int num_inodes;
+    int num_blocks;
+    int block_size;
+};
+
+struct inode {
+    int type;                   // FREE, FILE_TYPE or DIR_TYPE
+    int size;                   // size in bytes
+    int links;                  // number of names that point to this inode
+    int blocks[NUM_DIRECT];     // data block numbers (-1 = not used)
+};
+
+struct dir_entry {
+    int  inum;                  // inode number (-1 = empty slot)
     char name[MAX_NAME];
-    int  parent;                      /* index of parent directory        */
-    int  size;                        /* file size in bytes               */
-    int  blocks[BLOCKS_PER_FILE];     /* block numbers, -1 = not used     */
-} Entry;
+};
 
-typedef struct {
-    int   magic;
-    Entry entries[MAX_ENTRIES];
-    int   block_used[NUM_BLOCKS];     /* bitmap: 1 = used, 0 = free       */
-    char  data[NUM_BLOCKS][BLOCK_SIZE];
-} Disk;
+// each directory uses ONE data block: 512 / 32 = 16 entries
+#define ENTRIES_PER_DIR (BLOCK_SIZE / (int)sizeof(struct dir_entry))
 
-Disk disk;                            /* in-memory copy of the disk       */
-int  cwd = ROOT;                      /* current working directory        */
+struct disk {
+    struct superblock sb;
+    char inode_bitmap[NUM_INODES];
+    char data_bitmap[NUM_BLOCKS];
+    struct inode inodes[NUM_INODES];          // inode table
+    char data[NUM_BLOCKS][BLOCK_SIZE];        // data blocks
+};
 
-/* ================= Disk persistence ================= */
+struct disk disk;      // the whole disk, kept in memory
+int cwd = ROOT;        // inode number of the current directory
 
-void clear_entry(int i)
-{
-    int b;
-    memset(&disk.entries[i], 0, sizeof(Entry));
-    for (b = 0; b < BLOCKS_PER_FILE; b++)
-        disk.entries[i].blocks[b] = -1;
-}
+/* ---------------- Inodes and blocks ---------------- */
 
-/* Make a new empty disk that only contains "/" */
-void format_disk(void)
-{
-    int i;
-    memset(&disk, 0, sizeof(Disk));
-    disk.magic = MAGIC;
-    for (i = 0; i < MAX_ENTRIES; i++)
-        clear_entry(i);
-
-    disk.entries[ROOT].type = T_DIR;
-    disk.entries[ROOT].parent = ROOT;      /* root's parent is itself */
-    strcpy(disk.entries[ROOT].name, "/");
-}
-
-void save_disk(void)
-{
-    FILE *fp = fopen(DISK_FILE, "wb");
-    if (fp == NULL) {
-        printf("Error: could not save virtual disk\n");
-        return;
-    }
-    fwrite(&disk, sizeof(Disk), 1, fp);
-    fclose(fp);
-}
-
-void load_disk(void)
-{
-    FILE *fp = fopen(DISK_FILE, "rb");
-    if (fp == NULL) {                      /* first run: no disk yet */
-        format_disk();
-        save_disk();
-        printf("Created new virtual disk '%s'.\n", DISK_FILE);
-        return;
-    }
-    if (fread(&disk, sizeof(Disk), 1, fp) != 1 || disk.magic != MAGIC) {
-        printf("Virtual disk is invalid. Formatting a new one.\n");
-        format_disk();
-        save_disk();
-    }
-    fclose(fp);
-}
-
-/* ================= Helpers ================= */
-
-/* Find an entry named `name` inside directory `dir`. Returns index or -1. */
-int find_child(int dir, const char *name)
-{
-    int i;
-    for (i = 1; i < MAX_ENTRIES; i++)
-        if (disk.entries[i].type != UNUSED &&
-            disk.entries[i].parent == dir &&
-            strcmp(disk.entries[i].name, name) == 0)
+// Find a free inode using the inode bitmap. Returns its number or -1.
+int alloc_inode(int type) {
+    for (int i = 0; i < NUM_INODES; i++) {
+        if (disk.inode_bitmap[i] == 0) {
+            disk.inode_bitmap[i] = 1;
+            disk.inodes[i].type = type;
+            disk.inodes[i].size = 0;
+            disk.inodes[i].links = 1;
+            for (int b = 0; b < NUM_DIRECT; b++)
+                disk.inodes[i].blocks[b] = -1;
             return i;
+        }
+    }
     return -1;
 }
 
-/* Returns 1 if directory `dir` has anything inside it. */
-int has_children(int dir)
-{
-    int i;
-    for (i = 1; i < MAX_ENTRIES; i++)
-        if (disk.entries[i].type != UNUSED && disk.entries[i].parent == dir)
-            return 1;
-    return 0;
-}
-
-/* Returns 1 if `node` is `dir` or is somewhere inside `dir`. */
-int is_inside(int node, int dir)
-{
-    while (node != ROOT) {
-        if (node == dir)
-            return 1;
-        node = disk.entries[node].parent;
-    }
-    return dir == ROOT;
-}
-
-/*
- * Turn a path into an entry index. Works with:
- *   "/"  "name"  "a/b"  "/a/b"  ".."  "../x"  "."
- * Returns -1 if something along the way does not exist.
- */
-int resolve_path(const char *path)
-{
-    char copy[MAX_LINE];
-    char *part;
-    int cur = (path[0] == '/') ? ROOT : cwd;
-
-    strncpy(copy, path, MAX_LINE - 1);
-    copy[MAX_LINE - 1] = '\0';
-
-    part = strtok(copy, "/");
-    while (part != NULL) {
-        if (disk.entries[cur].type != T_DIR)
-            return -1;                     /* can't go inside a file */
-        if (strcmp(part, "..") == 0)
-            cur = disk.entries[cur].parent;
-        else if (strcmp(part, ".") != 0) {
-            cur = find_child(cur, part);
-            if (cur < 0)
-                return -1;
+// Find a free data block using the data bitmap. Returns its number or -1.
+int alloc_block() {
+    for (int i = 0; i < NUM_BLOCKS; i++) {
+        if (disk.data_bitmap[i] == 0) {
+            disk.data_bitmap[i] = 1;
+            memset(disk.data[i], 0, BLOCK_SIZE);
+            return i;
         }
+    }
+    return -1;
+}
+
+// Free all data blocks of an inode.
+void free_blocks(int inum) {
+    for (int b = 0; b < NUM_DIRECT; b++) {
+        int blk = disk.inodes[inum].blocks[b];
+        if (blk != -1) {
+            disk.data_bitmap[blk] = 0;
+            disk.inodes[inum].blocks[b] = -1;
+        }
+    }
+    disk.inodes[inum].size = 0;
+}
+
+// Free an inode and its data blocks.
+void free_inode(int inum) {
+    free_blocks(inum);
+    disk.inodes[inum].type = FREE;
+    disk.inode_bitmap[inum] = 0;
+}
+
+int count_free_blocks() {
+    int count = 0;
+    for (int i = 0; i < NUM_BLOCKS; i++)
+        if (disk.data_bitmap[i] == 0)
+            count++;
+    return count;
+}
+
+/* ---------------- Directories ---------------- */
+
+// Get the list of entries stored in a directory's data block.
+struct dir_entry *get_entries(int dir) {
+    int blk = disk.inodes[dir].blocks[0];
+    return (struct dir_entry *) disk.data[blk];
+}
+
+// Look up a name in a directory. Returns its inode number or -1.
+int dir_lookup(int dir, const char *name) {
+    struct dir_entry *entries = get_entries(dir);
+    for (int i = 0; i < ENTRIES_PER_DIR; i++)
+        if (entries[i].inum != -1 && strcmp(entries[i].name, name) == 0)
+            return entries[i].inum;
+    return -1;
+}
+
+// Add a (name, inode number) pair to a directory. Returns 0 or -1.
+int dir_add(int dir, const char *name, int inum) {
+    struct dir_entry *entries = get_entries(dir);
+    for (int i = 0; i < ENTRIES_PER_DIR; i++) {
+        if (entries[i].inum == -1) {
+            entries[i].inum = inum;
+            strcpy(entries[i].name, name);
+            disk.inodes[dir].size += sizeof(struct dir_entry);
+            return 0;
+        }
+    }
+    printf("Error: Directory Full\n");
+    return -1;
+}
+
+// Remove a name from a directory.
+void dir_remove(int dir, const char *name) {
+    struct dir_entry *entries = get_entries(dir);
+    for (int i = 0; i < ENTRIES_PER_DIR; i++) {
+        if (entries[i].inum != -1 && strcmp(entries[i].name, name) == 0) {
+            entries[i].inum = -1;
+            entries[i].name[0] = '\0';
+            disk.inodes[dir].size -= sizeof(struct dir_entry);
+            return;
+        }
+    }
+}
+
+// A directory is empty if it only has "." and "..".
+int dir_is_empty(int dir) {
+    struct dir_entry *entries = get_entries(dir);
+    for (int i = 0; i < ENTRIES_PER_DIR; i++) {
+        if (entries[i].inum != -1 &&
+            strcmp(entries[i].name, ".") != 0 &&
+            strcmp(entries[i].name, "..") != 0)
+            return 0;
+    }
+    return 1;
+}
+
+// Make a new directory inode with "." and "..". Returns inode number or -1.
+int make_directory(int parent) {
+    int inum = alloc_inode(DIR_TYPE);
+    if (inum == -1) {
+        printf("Error: Disk Full (no free inodes)\n");
+        return -1;
+    }
+    int blk = alloc_block();
+    if (blk == -1) {
+        printf("Error: Disk Full\n");
+        free_inode(inum);
+        return -1;
+    }
+    disk.inodes[inum].blocks[0] = blk;
+
+    struct dir_entry *entries = get_entries(inum);
+    for (int i = 0; i < ENTRIES_PER_DIR; i++)
+        entries[i].inum = -1;              // all slots start empty
+
+    dir_add(inum, ".", inum);              // "."  = itself
+    dir_add(inum, "..", parent);           // ".." = its parent
+    disk.inodes[inum].links = 2;
+    return inum;
+}
+
+/* ---------------- Paths ---------------- */
+
+// Follow a path one name at a time, like the "Access Paths" slide.
+// Starts at "/" if the path begins with '/', otherwise at cwd.
+int resolve_path(const char *path) {
+    char copy[MAX_LINE];
+    strcpy(copy, path);
+
+    int cur = cwd;
+    if (path[0] == '/')
+        cur = ROOT;
+
+    char *part = strtok(copy, "/");
+    while (part != NULL) {
+        if (disk.inodes[cur].type != DIR_TYPE)
+            return -1;                     // can't go inside a file
+        cur = dir_lookup(cur, part);       // "." and ".." work here too
+        if (cur == -1)
+            return -1;
         part = strtok(NULL, "/");
     }
     return cur;
 }
 
-/* Build the full path of an entry, e.g. "/OS Project/docs" */
-void build_path(int idx, char *out)
-{
-    if (idx == ROOT) {
+// Find the name a directory uses for one of its children.
+const char *find_name(int dir, int inum) {
+    struct dir_entry *entries = get_entries(dir);
+    for (int i = 0; i < ENTRIES_PER_DIR; i++)
+        if (entries[i].inum == inum && strcmp(entries[i].name, ".") != 0 &&
+            strcmp(entries[i].name, "..") != 0)
+            return entries[i].name;
+    return "?";
+}
+
+// Build the full path of a directory, like "/OS Project".
+// Go up with "..", then ask the parent what our name is.
+void build_path(int dir, char *out) {
+    if (dir == ROOT) {
         out[0] = '\0';
         return;
     }
-    build_path(disk.entries[idx].parent, out);   /* parent's path first */
+    int parent = dir_lookup(dir, "..");
+    build_path(parent, out);
     strcat(out, "/");
-    strcat(out, disk.entries[idx].name);
+    strcat(out, find_name(parent, dir));
 }
 
-/* A name must be 1-31 chars, have no '/', and not be "." or ".." */
-int valid_name(const char *name)
-{
-    int len = strlen(name);
-    if (len == 0 || len >= MAX_NAME || strchr(name, '/') != NULL)
+// A name can't be empty, too long, have '/', or be "." or "..".
+int valid_name(const char *name) {
+    if (strlen(name) == 0 || strlen(name) >= MAX_NAME)
+        return 0;
+    if (strchr(name, '/') != NULL)
         return 0;
     if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0)
         return 0;
     return 1;
 }
 
-/* Create a new file or directory in `dir`. Returns index or -1. */
-int create_entry(int dir, const char *name, int type)
-{
-    int i;
-    if (!valid_name(name)) {
-        printf("Error: invalid name '%s'\n", name);
-        return -1;
-    }
-    if (find_child(dir, name) >= 0) {
-        printf("Error: '%s' already exists\n", name);
-        return -1;
-    }
-    for (i = 1; i < MAX_ENTRIES; i++) {
-        if (disk.entries[i].type == UNUSED) {
-            clear_entry(i);
-            disk.entries[i].type = type;
-            disk.entries[i].parent = dir;
-            strcpy(disk.entries[i].name, name);
-            return i;
-        }
-    }
-    printf("Error: Disk Full (no free entries)\n");
-    return -1;
-}
+/* ---------------- File data ---------------- */
 
-/* ================= Block management ================= */
-
-int count_free_blocks(void)
-{
-    int i, count = 0;
-    for (i = 0; i < NUM_BLOCKS; i++)
-        if (disk.block_used[i] == 0)
-            count++;
-    return count;
-}
-
-/* Give back all blocks a file is using. */
-void free_blocks(int idx)
-{
-    int b;
-    Entry *e = &disk.entries[idx];
-    for (b = 0; b < BLOCKS_PER_FILE; b++) {
-        if (e->blocks[b] != -1) {
-            disk.block_used[e->blocks[b]] = 0;
-            e->blocks[b] = -1;
-        }
-    }
-    e->size = 0;
-}
-
-/* Count how many blocks a file is currently using. */
-int blocks_owned(int idx)
-{
-    int b, count = 0;
-    for (b = 0; b < BLOCKS_PER_FILE; b++)
-        if (disk.entries[idx].blocks[b] != -1)
-            count++;
-    return count;
-}
-
-/*
- * Replace a file's contents with `text`.
- * We check for space FIRST so a failed write keeps the old contents.
- */
-int write_data(int idx, const char *text, int len)
-{
-    int needed = (len + BLOCK_SIZE - 1) / BLOCK_SIZE;   /* round up */
-    int b, i, offset = 0;
-
+// Replace a file's data. Check for space FIRST so a failed write
+// does not destroy the old data.
+int write_data(int inum, const char *text, int len) {
     if (len > MAX_FILE_SIZE) {
         printf("Error: File Too Large (max %d bytes)\n", MAX_FILE_SIZE);
         return -1;
     }
-    if (needed > count_free_blocks() + blocks_owned(idx)) {
+
+    int needed = (len + BLOCK_SIZE - 1) / BLOCK_SIZE;   // round up
+    int owned = 0;
+    for (int b = 0; b < NUM_DIRECT; b++)
+        if (disk.inodes[inum].blocks[b] != -1)
+            owned++;
+    if (needed > count_free_blocks() + owned) {
         printf("Error: Disk Full\n");
         return -1;
     }
 
-    free_blocks(idx);
-    for (b = 0; b < needed; b++) {
-        /* find a free block */
-        for (i = 0; i < NUM_BLOCKS; i++)
-            if (disk.block_used[i] == 0)
-                break;
-        disk.block_used[i] = 1;
-        disk.entries[idx].blocks[b] = i;
+    free_blocks(inum);
+    int offset = 0;
+    for (int b = 0; b < needed; b++) {
+        int blk = alloc_block();
+        disk.inodes[inum].blocks[b] = blk;
 
-        /* copy up to one block of text into it */
         int chunk = len - offset;
         if (chunk > BLOCK_SIZE)
             chunk = BLOCK_SIZE;
-        memcpy(disk.data[i], text + offset, chunk);
+        memcpy(disk.data[blk], text + offset, chunk);
         offset += chunk;
     }
-    disk.entries[idx].size = len;
+    disk.inodes[inum].size = len;
     return 0;
 }
 
-/* Copy a file's contents into `out`. Returns number of bytes. */
-int read_data(int idx, char *out)
-{
-    Entry *e = &disk.entries[idx];
-    int b, offset = 0;
-    for (b = 0; b < BLOCKS_PER_FILE && offset < e->size; b++) {
-        int chunk = e->size - offset;
+// Copy a file's data into buf. Returns the number of bytes.
+int read_data(int inum, char *buf) {
+    int size = disk.inodes[inum].size;
+    int offset = 0;
+    for (int b = 0; offset < size; b++) {
+        int chunk = size - offset;
         if (chunk > BLOCK_SIZE)
             chunk = BLOCK_SIZE;
-        memcpy(out + offset, disk.data[e->blocks[b]], chunk);
+        memcpy(buf + offset, disk.data[disk.inodes[inum].blocks[b]], chunk);
         offset += chunk;
     }
-    return offset;
+    return size;
 }
 
-/* ================= Commands ================= */
-/* Each command returns 1 if it changed the disk (so we save). */
+/* ---------------- Saving and loading the disk ---------------- */
 
-int cmd_mkdir(char *name)
-{
-    return create_entry(cwd, name, T_DIR) >= 0;
+// Like mkfs: make an empty file system with only "/".
+void format_disk() {
+    memset(&disk, 0, sizeof(disk));
+    disk.sb.magic = MAGIC;
+    disk.sb.num_inodes = NUM_INODES;
+    disk.sb.num_blocks = NUM_BLOCKS;
+    disk.sb.block_size = BLOCK_SIZE;
+    make_directory(ROOT);                  // root is inode 0, its parent is itself
 }
 
-int cmd_touch(char *name)
-{
-    int idx = find_child(cwd, name);
-    if (idx >= 0 && disk.entries[idx].type == T_FILE)
-        return 0;                          /* file already exists: do nothing */
-    return create_entry(cwd, name, T_FILE) >= 0;
+// Save the disk ATOMICALLY (Persistence Part 2 slide):
+// write a temp file, fsync it, then rename it over the real file.
+void save_disk() {
+    int fd = open(TEMP_FILE, O_CREAT | O_WRONLY | O_TRUNC, 0644);
+    if (fd == -1) {
+        perror("Error opening file");
+        return;
+    }
+    ssize_t bytes_written = write(fd, &disk, sizeof(disk));
+    if (bytes_written == -1) {
+        perror("Error writing to file");
+        close(fd);
+        return;
+    }
+    fsync(fd);                             // force the data onto the disk
+    close(fd);
+    rename(TEMP_FILE, DISK_FILE);          // swap in the new disk
 }
 
-void cmd_ls(void)
-{
-    int i;
-    for (i = 1; i < MAX_ENTRIES; i++) {
-        Entry *e = &disk.entries[i];
-        if (e->type == UNUSED || e->parent != cwd)
-            continue;
-        if (e->type == T_DIR)
-            printf("\"%s\" <DIR>\n", e->name);
-        else
-            printf("\"%s\" (%d bytes)\n", e->name, e->size);
+// Like mounting: read the disk and check the superblock first.
+void load_disk() {
+    int fd = open(DISK_FILE, O_RDONLY);
+    if (fd == -1) {
+        printf("[System] No disk found. Creating '%s'.\n", DISK_FILE);
+        format_disk();
+        save_disk();
+        return;
+    }
+    ssize_t bytes_read = read(fd, &disk, sizeof(disk));
+    close(fd);
+
+    if (bytes_read != sizeof(disk) || disk.sb.magic != MAGIC) {
+        printf("[System] Disk is invalid. Formatting a new one.\n");
+        format_disk();
+        save_disk();
     }
 }
 
-void cmd_cd(char *path)
-{
-    int idx = resolve_path(path);
-    if (idx < 0)
-        printf("Error: Directory Not Found: '%s'\n", path);
-    else if (disk.entries[idx].type != T_DIR)
-        printf("Error: '%s' is not a directory\n", path);
-    else
-        cwd = idx;
-}
+/* ---------------- Commands ---------------- */
+// Commands that change the disk return 1 so main() saves it.
 
-void cmd_pwd(void)
-{
-    char path[MAX_LINE];
-    build_path(cwd, path);
-    printf("%s\n", cwd == ROOT ? "/" : path);
-}
-
-int cmd_rm(char *path)
-{
-    int idx = resolve_path(path);
-    if (idx < 0) {
-        printf("Error: File Not Found: '%s'\n", path);
+int cmd_mkdir(char *name) {
+    if (!valid_name(name)) {
+        printf("Error: invalid name '%s'\n", name);
         return 0;
     }
-    if (idx == ROOT || is_inside(cwd, idx)) {
-        printf("Error: cannot remove root or the current directory\n");
+    if (dir_lookup(cwd, name) != -1) {
+        printf("Error: '%s' already exists\n", name);
         return 0;
     }
-    if (disk.entries[idx].type == T_DIR && has_children(idx)) {
-        printf("Error: Directory Not Empty: '%s'\n", path);
+    int inum = make_directory(cwd);
+    if (inum == -1)
+        return 0;
+    if (dir_add(cwd, name, inum) == -1) {
+        free_inode(inum);
         return 0;
     }
-    free_blocks(idx);
-    clear_entry(idx);
     return 1;
 }
 
-int cmd_write(char *path, char *text)
-{
-    int idx = resolve_path(path);
-    if (idx < 0) {
-        printf("Error: File Not Found: '%s' (use touch first)\n", path);
+int cmd_touch(char *name) {
+    if (!valid_name(name)) {
+        printf("Error: invalid name '%s'\n", name);
         return 0;
     }
-    if (disk.entries[idx].type != T_FILE) {
-        printf("Error: '%s' is a directory\n", path);
+    int existing = dir_lookup(cwd, name);
+    if (existing != -1) {
+        if (disk.inodes[existing].type == DIR_TYPE)
+            printf("Error: '%s' is a directory\n", name);
+        return 0;                          // file already exists
+    }
+    int inum = alloc_inode(FILE_TYPE);
+    if (inum == -1) {
+        printf("Error: Disk Full (no free inodes)\n");
         return 0;
     }
-    return write_data(idx, text, strlen(text)) == 0;
+    if (dir_add(cwd, name, inum) == -1) {
+        free_inode(inum);
+        return 0;
+    }
+    return 1;
 }
 
-void cmd_read(char *path)
-{
+void cmd_ls() {
+    struct dir_entry *entries = get_entries(cwd);
+    for (int i = 0; i < ENTRIES_PER_DIR; i++) {
+        if (entries[i].inum == -1)
+            continue;
+        if (strcmp(entries[i].name, ".") == 0 || strcmp(entries[i].name, "..") == 0)
+            continue;
+        struct inode *node = &disk.inodes[entries[i].inum];
+        if (node->type == DIR_TYPE)
+            printf("\"%s\" <DIR>\n", entries[i].name);
+        else
+            printf("\"%s\" (%d bytes)\n", entries[i].name, node->size);
+    }
+}
+
+void cmd_cd(char *path) {
+    int inum = resolve_path(path);
+    if (inum == -1)
+        printf("Error: Directory Not Found: '%s'\n", path);
+    else if (disk.inodes[inum].type != DIR_TYPE)
+        printf("Error: '%s' is not a directory\n", path);
+    else
+        cwd = inum;
+}
+
+void cmd_pwd() {
+    char path[MAX_LINE];
+    build_path(cwd, path);
+    if (cwd == ROOT)
+        printf("/\n");
+    else
+        printf("%s\n", path);
+}
+
+// rm works like unlink(): remove the name, lower the link count,
+// and free the inode when no names point to it anymore.
+int cmd_rm(char *name) {
+    int inum = dir_lookup(cwd, name);
+    if (inum == -1) {
+        printf("Error: File Not Found: '%s'\n", name);
+        return 0;
+    }
+    if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) {
+        printf("Error: cannot remove '%s'\n", name);
+        return 0;
+    }
+    if (disk.inodes[inum].type == DIR_TYPE && !dir_is_empty(inum)) {
+        printf("Error: Directory Not Empty: '%s'\n", name);
+        return 0;
+    }
+
+    dir_remove(cwd, name);
+    disk.inodes[inum].links--;
+    if (disk.inodes[inum].type == DIR_TYPE || disk.inodes[inum].links == 0)
+        free_inode(inum);
+    return 1;
+}
+
+int cmd_write(char *name, char *text) {
+    int inum = dir_lookup(cwd, name);
+    if (inum == -1) {
+        printf("Error: File Not Found: '%s' (use touch first)\n", name);
+        return 0;
+    }
+    if (disk.inodes[inum].type != FILE_TYPE) {
+        printf("Error: '%s' is a directory\n", name);
+        return 0;
+    }
+    if (write_data(inum, text, strlen(text)) == -1)
+        return 0;
+    return 1;
+}
+
+void cmd_read(char *name) {
     char buf[MAX_FILE_SIZE + 1];
-    int idx = resolve_path(path), len;
-    if (idx < 0) {
-        printf("Error: File Not Found: '%s'\n", path);
+    int inum = dir_lookup(cwd, name);
+    if (inum == -1) {
+        printf("Error: File Not Found: '%s'\n", name);
         return;
     }
-    if (disk.entries[idx].type != T_FILE) {
-        printf("Error: '%s' is a directory\n", path);
+    if (disk.inodes[inum].type != FILE_TYPE) {
+        printf("Error: '%s' is a directory\n", name);
         return;
     }
-    len = read_data(idx, buf);
+    int len = read_data(inum, buf);
     buf[len] = '\0';
     printf("%s\n", buf);
 }
 
-/* cp file newname   OR   cp file somedir */
-int cmd_cp(char *src_path, char *dest_path)
-{
+// cp: make a NEW inode and copy the data into new blocks.
+// dest can be a new name, or a directory to copy into.
+int cmd_cp(char *src_name, char *dest) {
     char buf[MAX_FILE_SIZE];
-    int src = resolve_path(src_path);
-    int dest = resolve_path(dest_path);
-    int new_idx, len;
-
-    if (src < 0) {
-        printf("Error: File Not Found: '%s'\n", src_path);
+    int src = dir_lookup(cwd, src_name);
+    if (src == -1) {
+        printf("Error: File Not Found: '%s'\n", src_name);
         return 0;
     }
-    if (disk.entries[src].type != T_FILE) {
+    if (disk.inodes[src].type != FILE_TYPE) {
         printf("Error: cp only copies files\n");
         return 0;
     }
 
-    if (dest >= 0 && disk.entries[dest].type == T_DIR)
-        new_idx = create_entry(dest, disk.entries[src].name, T_FILE);
-    else
-        new_idx = create_entry(cwd, dest_path, T_FILE);
-    if (new_idx < 0)
+    int target_dir = cwd;
+    char *new_name = dest;
+    int d = resolve_path(dest);
+    if (d != -1 && disk.inodes[d].type == DIR_TYPE) {
+        target_dir = d;                    // copy into that directory
+        new_name = src_name;               // keep the same name
+    }
+    if (!valid_name(new_name) || dir_lookup(target_dir, new_name) != -1) {
+        printf("Error: '%s' already exists or is not a valid name\n", new_name);
         return 0;
+    }
 
-    len = read_data(src, buf);
-    if (write_data(new_idx, buf, len) < 0) {
-        clear_entry(new_idx);              /* undo: not enough space */
+    int inum = alloc_inode(FILE_TYPE);
+    if (inum == -1) {
+        printf("Error: Disk Full (no free inodes)\n");
+        return 0;
+    }
+    int len = read_data(src, buf);
+    if (write_data(inum, buf, len) == -1 || dir_add(target_dir, new_name, inum) == -1) {
+        free_inode(inum);                  // undo
         return 0;
     }
     return 1;
 }
 
-/* mv item newname   OR   mv item somedir */
-int cmd_mv(char *src_path, char *dest_path)
-{
-    int src = resolve_path(src_path);
-    int dest = resolve_path(dest_path);
-
-    if (src < 0) {
-        printf("Error: File Not Found: '%s'\n", src_path);
+// mv works like rename(): only the directory entries change.
+// The inode and its data blocks stay where they are.
+int cmd_mv(char *src_name, char *dest) {
+    int src = dir_lookup(cwd, src_name);
+    if (src == -1) {
+        printf("Error: File Not Found: '%s'\n", src_name);
         return 0;
     }
-    if (src == ROOT) {
-        printf("Error: cannot move root\n");
+    if (strcmp(src_name, ".") == 0 || strcmp(src_name, "..") == 0) {
+        printf("Error: cannot move '%s'\n", src_name);
         return 0;
     }
 
-    if (dest >= 0 && disk.entries[dest].type == T_DIR) {
-        /* move into a directory */
-        if (is_inside(dest, src)) {
+    int target_dir = cwd;
+    char *new_name = dest;                 // rename in the same directory
+    int d = resolve_path(dest);
+    if (d != -1 && disk.inodes[d].type == DIR_TYPE) {
+        target_dir = d;                    // move into that directory
+        new_name = src_name;
+    }
+
+    // a directory can't be moved inside itself
+    int check = target_dir;
+    while (check != ROOT) {
+        if (check == src) {
             printf("Error: cannot move a directory into itself\n");
             return 0;
         }
-        if (find_child(dest, disk.entries[src].name) >= 0) {
-            printf("Error: '%s' already exists there\n", disk.entries[src].name);
-            return 0;
-        }
-        disk.entries[src].parent = dest;
-    } else {
-        /* rename in the same directory */
-        if (!valid_name(dest_path)) {
-            printf("Error: invalid name '%s'\n", dest_path);
-            return 0;
-        }
-        if (find_child(disk.entries[src].parent, dest_path) >= 0) {
-            printf("Error: '%s' already exists\n", dest_path);
-            return 0;
-        }
-        strcpy(disk.entries[src].name, dest_path);
+        check = dir_lookup(check, "..");
+    }
+
+    if (!valid_name(new_name) || dir_lookup(target_dir, new_name) != -1) {
+        printf("Error: '%s' already exists or is not a valid name\n", new_name);
+        return 0;
+    }
+
+    if (dir_add(target_dir, new_name, src) == -1)
+        return 0;
+    dir_remove(cwd, src_name);
+
+    // a moved directory gets a new parent, so fix its ".."
+    if (disk.inodes[src].type == DIR_TYPE) {
+        struct dir_entry *entries = get_entries(src);
+        for (int i = 0; i < ENTRIES_PER_DIR; i++)
+            if (strcmp(entries[i].name, "..") == 0)
+                entries[i].inum = target_dir;
     }
     return 1;
 }
 
-/* ================= Input parsing ================= */
-
-/*
- * Split a line into words. Text inside double quotes is one word,
- * so  mkdir "OS Project"  gives  ["mkdir", "OS Project"].
- */
-int parse(char *line, char *args[])
-{
-    int n = 0;
-    char *p = line;
-
-    while (*p != '\0' && n < MAX_ARGS) {
-        while (*p == ' ' || *p == '\t')    /* skip spaces */
-            p++;
-        if (*p == '\0')
-            break;
-
-        if (*p == '"') {                   /* quoted word */
-            p++;
-            args[n++] = p;
-            while (*p != '\0' && *p != '"')
-                p++;
-        } else {                           /* normal word */
-            args[n++] = p;
-            while (*p != '\0' && *p != ' ' && *p != '\t')
-                p++;
-        }
-        if (*p != '\0')
-            *p++ = '\0';                   /* end the word */
+// stat: show inode info, like check_file_info() in Lab 11.
+void cmd_stat(char *name) {
+    int inum = dir_lookup(cwd, name);
+    if (inum == -1) {
+        printf("Error: File Not Found: '%s'\n", name);
+        return;
     }
-    return n;
+    struct inode *node = &disk.inodes[inum];
+    printf("File: %s | Inode: %d | Links: %d | Size: %d bytes | Blocks:",
+           name, inum, node->links, node->size);
+    for (int b = 0; b < NUM_DIRECT; b++)
+        if (node->blocks[b] != -1)
+            printf(" %d", node->blocks[b]);
+    printf("\n");
 }
 
-/* ================= Main loop ================= */
+/* ---------------- Reading the command line ---------------- */
 
-int main(void)
-{
+// Split a line into words. Text in "quotes" counts as one word,
+// so names can have spaces:  mkdir "OS Project"
+int parse(char *line, char *args[]) {
+    int count = 0;
+    int i = 0;
+    while (line[i] != '\0' && count < MAX_ARGS) {
+        while (line[i] == ' ')             // skip spaces
+            i++;
+        if (line[i] == '\0')
+            break;
+
+        if (line[i] == '"') {              // quoted word
+            i++;
+            args[count++] = &line[i];
+            while (line[i] != '\0' && line[i] != '"')
+                i++;
+        } else {                           // normal word
+            args[count++] = &line[i];
+            while (line[i] != '\0' && line[i] != ' ')
+                i++;
+        }
+        if (line[i] != '\0') {
+            line[i] = '\0';                // end the word here
+            i++;
+        }
+    }
+    return count;
+}
+
+int main() {
     char line[MAX_LINE];
     char path[MAX_LINE];
     char *args[MAX_ARGS];
-    int argc, changed;
 
     load_disk();
 
     while (1) {
-        /* prompt: os_shell> or os_shell/OS Project> */
         build_path(cwd, path);
         printf("os_shell%s> ", path);
         fflush(stdout);
 
-        if (fgets(line, sizeof(line), stdin) == NULL)
-            break;                         /* Ctrl+D: save and quit */
-        line[strcspn(line, "\r\n")] = '\0';
+        if (fgets(line, MAX_LINE, stdin) == NULL)
+            break;                         // end of input: save and quit
+        if (strchr(line, '\n') == NULL && !feof(stdin)) {
+            int ch;                        // line too long: skip the rest of it
+            while ((ch = getchar()) != '\n' && ch != EOF)
+                ;
+            printf("Error: input line too long\n");
+            continue;
+        }
+        line[strcspn(line, "\r\n")] = '\0';    // remove the newline
 
-        argc = parse(line, args);
+        int argc = parse(line, args);
         if (argc == 0)
             continue;
 
-        changed = 0;
+        int changed = 0;
         if (strcmp(args[0], "exit") == 0)
             break;
         else if (strcmp(args[0], "ls") == 0)
@@ -557,6 +686,8 @@ int main(void)
             changed = cmd_rm(args[1]);
         else if (strcmp(args[0], "read") == 0 && argc == 2)
             cmd_read(args[1]);
+        else if (strcmp(args[0], "stat") == 0 && argc == 2)
+            cmd_stat(args[1]);
         else if (strcmp(args[0], "write") == 0 && argc == 3)
             changed = cmd_write(args[1], args[2]);
         else if (strcmp(args[0], "cp") == 0 && argc == 3)
@@ -564,11 +695,10 @@ int main(void)
         else if (strcmp(args[0], "mv") == 0 && argc == 3)
             changed = cmd_mv(args[1], args[2]);
         else
-            printf("Error: unknown command or wrong arguments: '%s'\n"
-                   "  (put names/text with spaces in \"quotes\")\n", args[0]);
+            printf("Error: unknown command or wrong arguments (use \"quotes\" for spaces)\n");
 
         if (changed)
-            save_disk();                   /* save after every change */
+            save_disk();                   // save after every change
     }
 
     printf("Saving virtual file system ... ");
