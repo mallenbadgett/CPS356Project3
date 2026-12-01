@@ -16,8 +16,8 @@
 #endif
 
 /* Disk file names  */
-#define disk_file       "vdisk.bin"    
-#define temp_file       "vdisk.tmp"    
+#define disk_file "vdisk.bin"    
+#define temp_file "vdisk.tmp"    
 #define magic_number 356
 
 
@@ -65,16 +65,14 @@ struct directory_entry {
     char name[max_name];
 };
 
+    //directory entries are placed here: 
 struct disk {
     struct superblock sb;
-    struct inode inodes[num_inodes];  
-    //directory entries are placed here:              
+    struct inode inodes[num_inodes];         
     struct directory_entry dirs[num_inodes][entries_per_dir];  
-
-
     char inode_bitmap[num_inodes];
     char data_bitmap[num_blocks];
-    char data[num_blocks][block_size];                   // data blocks (file text)
+    char data[num_blocks][block_size];                
 };
 
 // the whole disk kept in the  memory
@@ -366,7 +364,7 @@ void format_disk()
 
     make_directory(root);        
 }
-// Save the disk atomacticlly
+
 // write a temp file
 // Save the disk atomically
 void save_disk()
@@ -707,7 +705,6 @@ void cmd_stat(char *name)
     }
     printf("File: %s | Inode: %d | Links: %d | Size: %d bytes | Blocks:",
            name, inum, disk.inodes[inum].links, disk.inodes[inum].size);
-
     for (int b = 0; b < num_direct; b++)
 
         if (disk.inodes[inum].blocks[b] != -1)
