@@ -116,7 +116,7 @@ void free_blocks(int inum)
         int blocks = disk.inodes[inum].blocks[b];
         if (blocks != -1) 
         {
-            disk.data_bitmap[b] = 0;
+            disk.data_bitmap[blocks] = 0;
             disk.inodes[inum].blocks[b] = -1;
         }
     }
