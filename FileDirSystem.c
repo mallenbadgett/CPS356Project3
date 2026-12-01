@@ -186,6 +186,24 @@ void dir_remove(int dir, char *name)
     }
 }
 
+
+
+
+void dir_find(int dir, char *name) 
+{
+    for (int i = 0; i < entries_per_dir; i++) 
+    {
+        if (disk.dirs[dir][i].inum != -1 && strcmp(disk.dirs[dir][i].name, name) == 0) {
+            disk.dirs[dir][i].inum = -1;
+
+            disk.dirs[dir][i].name[0] = '\0';
+            disk.inodes[dir].size -= sizeof(struct directory_entry);
+            return;
+        }
+    }
+}
+
+
 // A directory is empty if it only has "." and ".."
 int dir_is_empty(int dir) {
     for (int i = 0; i < entries_per_dir; i++)
@@ -712,6 +730,28 @@ void cmd_stat(char *name)
     printf("\n");
 }
 
+
+int cmd_find(char *name)
+{
+    int inum = dir_lookup(cwd, name);
+
+       if (inum == -1)
+       {
+           printf("Error: File Not Found: '%s'\n", name);
+           return 0;
+       }
+    for (int i = 0; i < entries_per_dir; i++){
+        if (disk.dirs[cwd][i].inum != -1 && strcmp(disk.dirs[cwd][i].name, name) == 0 )
+        {
+            printf("File found '%s'\n", name);
+            return 0;
+        }
+    }
+        printf("Error: directory Not Empty: '%s'\n", name);
+        return 0;
+}
+
+
 int parse(char *line, char args[max_arguments][max_line])
  {
     int count = 0;
@@ -791,6 +831,8 @@ int main() {
             cmd_cd(args[1]);
         else if (strcmp(args[0], "rm") == 0 && argc == 2)
             changed = cmd_rm(args[1]);
+        else if (strcmp(args[0], "find") == 0 && argc == 2)
+            changed = cmd_find(args[1]);
         else if (strcmp(args[0], "read") == 0 && argc == 2)
             cmd_read(args[1]);
         else if (strcmp(args[0], "stat") == 0 && argc == 2)
