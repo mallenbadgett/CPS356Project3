@@ -9,13 +9,17 @@
 #include <stdio.h>      
 #include <string.h>     
 #include <fcntl.h>      
-#include <unistd.h>     
+#include <unistd.h>
+
+#ifdef _WIN32
+#include <io.h>
+#endif
 
 /* Disk file names  */
 #define disk_file       "vdisk.bin"    
 #define temp_file       "vdisk.tmp"    
-#define magic_number 356            
-                                       
+#define magic_number 356
+
 
 /*  Disk sizes */
 #define block_size 512                                                  
@@ -364,25 +368,35 @@ void format_disk()
 }
 // Save the disk atomacticlly
 // write a temp file
+// Save the disk atomically
 void save_disk()
-    {
+{
+    // Write to a temporary file first
     int fd = open(temp_file, O_CREAT | O_WRONLY | O_TRUNC, 0644);
+
     if (fd == -1)
     {
         perror("Error opening file");
         return;
     }
+
     ssize_t bytes_written = write(fd, &disk, sizeof(disk));
+
     if (bytes_written == -1)
-     {
+    {
         perror("Error writing to file");
         close(fd);
         return;
     }
 
-    fsync(fd);                            
+#ifdef _WIN32
+    _commit(fd);   // Windows
+#else
+    fsync(fd);    // Linux/macOS
+#endif
+
     close(fd);
-    rename(temp_file, disk_file);         
+    rename(temp_file, disk_file);
 }
 
 // will read the disk and check the superblock first
